@@ -89,7 +89,7 @@ public final class DisDeluxeMCPServer: Sendable {
         case "initialize":
             let requested = params["protocolVersion"] as? String
             let negotiated = (requested == "2025-03-26" || requested == "2024-11-05") ? requested! : Self.protocolVersion
-            let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.0"
+            let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.0"
             return makeResultResponse(id: id, result: [
                 "protocolVersion": negotiated,
                 "capabilities": ["tools": [:]],

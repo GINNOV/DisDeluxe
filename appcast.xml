@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
+  <channel>
+    <title>DisDeluxe Changelog</title>
+    <item>
+      <title>Version 1.0.0 (Build 1)</title>
+      <description><![CDATA[
+<h4>What's New</h4>
+<ul>
+    <li><strong>Multi-Format Amiga Inputs (<code>DisDeluxeCore</code>):</strong> Pure Swift loaders for <code>.adf</code> (DD/HD bootblock checksum, OFS/FFS traversal, per-track Shannon entropy, mirrored-track detection, NDOS slicing), AmigaDOS <code>HUNK</code> executables (<code>RELOC32</code>/<code>RELOC32SHORT</code>/<code>SYMBOL</code>), raw load-at-address binaries with embedded signature scanning (<code>FORM</code>, <code>HUNK</code>, <code>$44894489</code>, packers), AREK <code>bpstate</code> snapshots, and uncompressed UAE <code>.uss</code> snapshots.</li>
+    <li><strong>Native MC68000 Decoder &amp; Bit-Exact Round-Trip:</strong> Full opcode groups <code>0x0</code>–<code>0xF</code> with exact EA legality, explicit <code>0(aN)</code> / <code>.w</code> / <code>.l</code>, reversed <code>MOVEM</code> pre-decrement masks, branch <code>.s</code>/<code>.w</code> fidelity, non-canonical <code>dc.w</code> fallback, and one-click <code>vasmm68k_mot -no-opt</code> SHA-256 verification with line-mapped byte mismatch diffs.</li>
+    <li><strong>Non-Destructive Config &amp; IRA <code>.cnf</code> Bridge:</strong> <code>.disdeluxe</code> JSON project bundle preserving labels, comments, and banners across region reclassifications (<code>Code</code>/<code>Data</code>/<code>Text</code>/<code>Jump Table</code>/<code>Copper List</code>/<code>Struct</code>/<code>Embedded Hunk</code>), plus two-way IRA <code>.cnf</code> import/export.</li>
+    <li><strong>Auto-Labeling, Semantic Anchors &amp; Transitive <code>hwscan</code>:</strong> Full <code>$DFF000..$DFF1FF</code> odd-byte custom chip support, CIA-A/B registers, Kickstart LVOs with disambiguation hints, per-block constant address-register tracking, semantic anchor index (<code>VPOSR</code>, <code>VHPOSR</code>, <code>AUDx</code>, <code>COPxLC</code>, <code>CLXDAT</code>, <code>JOYxDAT</code>, <code>INTREQR</code>, Blitter, disk sync, LVOs), cycle-safe transitive <code>hwscan</code>, Call Graph view, indirect-call resolver UI, and Copper list analyzer with RGB12 palette swatches.</li>
+    <li><strong>Measured vAmiga RPC Bridge &amp; RAM Diff:</strong> POSIX TCP JSON-RPC 2.0 <code>retroshell</code> client with <code>vAmiga.ini</code> backup/restore, serialized console drawer, clickable <code>PC</code>, <code>BPStateWriter</code>, and RAM Diff viewer correlating changed bytes back to labels and code xrefs.</li>
+    <li><strong>Suite Handoff &amp; 16-Tool Headless MCP Server (<code>--mcp-server</code>):</strong> Export standalone buildable <code>.s</code> files for <strong>AmigaPlayground</strong>, raw slices + <code>.rip-manifest.json</code> hints for <strong>RipDeluxe</strong>, reveal sources in <strong>ADFinder</strong>, and expose 16 JSON-RPC 2.0 MCP tools plus the <code>disdeluxe</code> CLI.</li>
+    <li><strong>Sparkle 2 Auto-Updates:</strong> Integrated EdDSA-signed update checking via <code>appcast.xml</code> and universal (<code>arm64</code> + <code>x86_64</code>) DMG packaging.</li>
+</ul>
+]]></description>
+      <pubDate>Thu, 31 Dec 2026 15:44:10 +0000</pubDate>
+      <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
+      <enclosure url="https://github.com/GINNOV/DisDeluxe/releases/download/v1.0.0.1/DisDeluxe-1.0.0_1.zip" sparkle:version="1" sparkle:shortVersionString="1.0.0" sparkle:edSignature="3d3a6/dwMR6gC0wWlRUZN0fTTJtxbm1LTwE/g4eaGMERPbmn50l1cIVXi2BkMvQpSBAYjlU5ueHlSOHmc8PSCA==" length="4339304" type="application/octet-stream" />
+    </item>
+  </channel>
+</rss>

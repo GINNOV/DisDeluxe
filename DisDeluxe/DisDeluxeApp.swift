@@ -15,6 +15,7 @@ enum DisDeluxeMain {
 
 struct DisDeluxeApp: App {
     @State private var store = WorkbenchStore()
+    @StateObject private var updaterController = UpdaterController()
 
     var body: some Scene {
         WindowGroup {
@@ -49,6 +50,8 @@ struct DisDeluxeApp: App {
         }
         .defaultSize(width: 1360, height: 860)
         .commands {
+            UpdaterCommands(updaterController: updaterController)
+
             CommandGroup(replacing: .newItem) {
                 Button("Open Target…") { openTargetPanel() }
                     .keyboardShortcut("o", modifiers: .command)

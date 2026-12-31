@@ -1,9 +1,13 @@
 .build/
 .swiftpm/
+build/
+dist/
+distribution/build/
 DerivedData/
-*.xcodeproj/
-*.xcworkspace/
-*.xcuserdata/
-*.xcuserstate
+*.xcodeproj/xcuserdata/
+*.xcodeproj/project.xcworkspace/xcuserdata/
+*.xcworkspace/xcuserdata/
 .DS_Store
+*.swp
+*~
 *.profraw
