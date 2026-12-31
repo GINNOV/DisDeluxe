@@ -14,7 +14,7 @@ struct SettingsView: View {
             Text("Settings")
                 .font(.title3.weight(.semibold))
 
-            GroupBox("Toolchain") {
+            GroupBox("Toolchain & Suite") {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         TextField("vasmm68k_mot path", text: $store.vasmPath)
@@ -27,6 +27,25 @@ struct SettingsView: View {
                     Text(store.vasmVersionText)
                         .font(.caption)
                         .foregroundStyle(.secondary)
+
+                    Divider()
+
+                    HStack(spacing: 12) {
+                        suiteBadge("AmigaPlayground", installed: SuiteHandoffBridge.isAmigaPlaygroundInstalled)
+                        suiteBadge("RipDeluxe", installed: SuiteHandoffBridge.isRipDeluxeInstalled)
+                        suiteBadge("ADFinder", installed: SuiteHandoffBridge.isADFinderInstalled)
+                        suiteBadge("vAmiga", installed: SuiteHandoffBridge.vAmigaAppURL != nil)
+                    }
+
+                    HStack {
+                        Text("vAmiga RPC port")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        TextField("8081", value: $store.vAmigaPort, format: .number)
+                            .font(.system(.caption, design: .monospaced))
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 90)
+                    }
                 }
             }
 
@@ -76,7 +95,18 @@ struct SettingsView: View {
             }
         }
         .padding(20)
-        .frame(width: 580)
+        .frame(width: 620)
+    }
+
+    private func suiteBadge(_ name: String, installed: Bool) -> some View {
+        HStack(spacing: 4) {
+            Circle()
+                .fill(installed ? DisDeluxeTheme.statusGreen : .secondary.opacity(0.45))
+                .frame(width: 7, height: 7)
+            Text(name)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(installed ? .primary : .secondary)
+        }
     }
 
     private func copy(_ text: String, tag: String) {

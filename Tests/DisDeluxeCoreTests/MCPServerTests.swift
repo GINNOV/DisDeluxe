@@ -26,7 +26,7 @@ struct MCPServerTests {
         let listResp = try call(server, id: 3, method: "tools/list")
         let listResult = try #require(listResp["result"] as? [String: Any])
         let tools = try #require(listResult["tools"] as? [[String: Any]])
-        #expect(tools.count == 13)
+        #expect(tools.count == 16)
 
         let tmpDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("disdeluxe-mcp-\(UUID().uuidString)", isDirectory: true)
@@ -132,5 +132,54 @@ struct MCPServerTests {
         let copText = try #require(((copResp["result"] as? [String: Any])?["content"] as? [[String: Any]])?.first?["text"] as? String)
         #expect(copText.contains("COLOR00"))
         #expect(copText.contains("$F00"))
+
+        // Phase 3 & 4 MCP tools: ram_diff, export_handoff, vamiga_run_probe
+        let diffA = tmpDir.appendingPathComponent("a.bin")
+        let diffB = tmpDir.appendingPathComponent("b.bin")
+        try Data([0x00, 0x01, 0x02, 0x03]).write(to: diffA)
+        try Data([0x00, 0xFF, 0x02, 0x03]).write(to: diffB)
+        let diffResp = try call(server, id: 14, method: "tools/call", params: [
+            "name": "ram_diff",
+            "arguments": ["baseline_path": diffA.path, "compare_path": diffB.path, "base_address": "$30000"]
+        ])
+        let diffText = try #require(((diffResp["result"] as? [String: Any])?["content"] as? [[String: Any]])?.first?["text"] as? String)
+        #expect(diffText.contains("\"changed_bytes\" : 1"))
+        #expect(diffText.contains("$030001"))
+
+        let handoffDir = tmpDir.appendingPathComponent("handoff", isDirectory: true)
+        let pgResp = try call(server, id: 15, method: "tools/call", params: [
+            "name": "export_handoff",
+            "arguments": [
+                "destination": "amiga_playground",
+                "path": p2URL.path,
+                "project_path": p2ProjURL.path,
+                "subroutine_address": "$30000",
+                "output_dir": handoffDir.path
+            ]
+        ])
+        let pgText = try #require(((pgResp["result"] as? [String: Any])?["content"] as? [[String: Any]])?.first?["text"] as? String)
+        #expect(pgText.contains("amiga_playground"))
+
+        let ripResp = try call(server, id: 16, method: "tools/call", params: [
+            "name": "export_handoff",
+            "arguments": [
+                "destination": "ripdeluxe",
+                "path": p2URL.path,
+                "base_address": "$30000",
+                "slice_address": "$30010",
+                "slice_length": 8,
+                "name": "pal_cop",
+                "output_dir": handoffDir.path
+            ]
+        ])
+        let ripText = try #require(((ripResp["result"] as? [String: Any])?["content"] as? [[String: Any]])?.first?["text"] as? String)
+        #expect(ripText.contains("ripdeluxe"))
+
+        let probeResp = try call(server, id: 17, method: "tools/call", params: [
+            "name": "vamiga_run_probe",
+            "arguments": ["commands": ["r cpu"], "host": "127.0.0.1", "port": 59999, "timeout_seconds": 0.5]
+        ])
+        let probeText = try #require(((probeResp["result"] as? [String: Any])?["content"] as? [[String: Any]])?.first?["text"] as? String)
+        #expect(probeText.contains("\"connected\" : false"))
     }
 }

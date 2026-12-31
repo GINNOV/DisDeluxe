@@ -7,6 +7,7 @@ enum CanvasTab: String, CaseIterable, Identifiable {
     case hex = "Hex"
     case copper = "Copper"
     case callGraph = "Call Graph"
+    case ramDiff = "RAM Diff"
     case entropy = "Entropy"
 
     var id: String { rawValue }
@@ -15,6 +16,7 @@ enum CanvasTab: String, CaseIterable, Identifiable {
 enum DrawerTab: String, CaseIterable, Identifiable {
     case roundTrip = "Round-Trip Diff"
     case issues = "Issues"
+    case vamiga = "vAmiga"
 
     var id: String { rawValue }
 }
@@ -41,6 +43,24 @@ final class WorkbenchStore {
     var focusedCallGraphAddress: UInt32? = nil
     var selectedAddress: UInt32?
     var searchText: String = ""
+
+    // Phase 3: RAM Diff & live vAmiga RPC bridge
+    var baselineRAMURL: URL?
+    var compareRAMURL: URL?
+    var ramDiffReport: RAMDiffReport?
+    var vAmigaHost: String = "127.0.0.1"
+    var vAmigaPort: Int = 8081 {
+        didSet { UserDefaults.standard.set(vAmigaPort, forKey: "vAmigaPort") }
+    }
+    var vAmigaConnected: Bool = false
+    var vAmigaBusy: Bool = false
+    var vAmigaRecords: [VAmigaCommandRecord] = []
+    var vAmigaCPU: VAmigaCPURegisters?
+    var vAmigaPatchedConfig: VAmigaServerConfig?
+    var vAmigaNextID: Int = 1
+
+    // Phase 4: Suite handoff status
+    var handoffStatusMessage: String?
     var activeCanvasTab: CanvasTab = .disassembly
     var activeDrawerTab: DrawerTab = .roundTrip
     var showBottomDrawer: Bool = false
@@ -62,6 +82,10 @@ final class WorkbenchStore {
     init() {
         if let saved = UserDefaults.standard.string(forKey: "vasmPath"), !saved.isEmpty {
             vasmPath = saved
+        }
+        let savedPort = UserDefaults.standard.integer(forKey: "vAmigaPort")
+        if savedPort > 0 && savedPort <= 65535 {
+            vAmigaPort = savedPort
         }
         refreshVasmVersion()
     }
@@ -282,6 +306,168 @@ final class WorkbenchStore {
         }
         selectedAddress = report.startAddress
         activeCanvasTab = .copper
+    }
+
+    func runRAMDiff(baseline: URL, compare: URL) {
+        do {
+            let bData = try RAMDiffEngine.loadRAMBytes(from: baseline)
+            let cData = try RAMDiffEngine.loadRAMBytes(from: compare)
+            ramDiffReport = RAMDiffEngine.diff(
+                baseline: bData,
+                compare: cData,
+                baseAddress: target?.baseAddress ?? 0,
+                baselineName: baseline.lastPathComponent,
+                compareName: compare.lastPathComponent,
+                project: project,
+                listing: listing
+            )
+            activeCanvasTab = .ramDiff
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func connectVAmiga() {
+        guard !vAmigaBusy else { return }
+        vAmigaBusy = true
+        let host = vAmigaHost
+        let port = vAmigaPort
+        Task.detached {
+            let client = VAmigaRPCClient(host: host, port: port, timeoutSeconds: 2.5)
+            let probeResult = VAmigaProbeRunner.run(commands: ["server", "r cpu"], client: client)
+            await MainActor.run {
+                self.vAmigaBusy = false
+                self.vAmigaConnected = probeResult.connected
+                if let cpu = probeResult.parsedCPU {
+                    self.vAmigaCPU = cpu
+                }
+                self.vAmigaRecords.append(contentsOf: probeResult.commands)
+                self.activeDrawerTab = .vamiga
+                self.showBottomDrawer = true
+            }
+        }
+    }
+
+    /// Disconnect leaves vAmiga running (matches AmigaPlayground/DESIGN.md contract).
+    func disconnectVAmiga() {
+        if let patched = vAmigaPatchedConfig {
+            try? VAmigaConfigPatcher().restore(config: patched)
+            vAmigaPatchedConfig = nil
+        }
+        vAmigaConnected = false
+    }
+
+    func sendVAmigaCommand(_ command: String) {
+        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !vAmigaBusy else { return }
+        vAmigaBusy = true
+        let host = vAmigaHost
+        let port = vAmigaPort
+        let cmdID = vAmigaNextID
+        vAmigaNextID += 1
+        Task.detached {
+            let client = VAmigaRPCClient(host: host, port: port, timeoutSeconds: 3.0)
+            let started = Date()
+            let fmt = ISO8601DateFormatter()
+            fmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            do {
+                let resp = try client.send(command: trimmed, id: cmdID)
+                let text = resp.result ?? ""
+                let record = VAmigaCommandRecord(
+                    id: cmdID,
+                    command: trimmed,
+                    response: text,
+                    error: resp.errorMessage,
+                    durationMs: Int(Date().timeIntervalSince(started) * 1000),
+                    timestamp: fmt.string(from: started)
+                )
+                let parsedCPU = VAmigaOutputParser.parseCPURegisters(from: text)
+                await MainActor.run {
+                    self.vAmigaBusy = false
+                    self.vAmigaConnected = true
+                    self.vAmigaRecords.append(record)
+                    if let parsedCPU { self.vAmigaCPU = parsedCPU }
+                }
+            } catch {
+                let record = VAmigaCommandRecord(
+                    id: cmdID,
+                    command: trimmed,
+                    response: "",
+                    error: error.localizedDescription,
+                    durationMs: Int(Date().timeIntervalSince(started) * 1000),
+                    timestamp: fmt.string(from: started)
+                )
+                await MainActor.run {
+                    self.vAmigaBusy = false
+                    self.vAmigaRecords.append(record)
+                }
+            }
+        }
+    }
+
+    func exportBPStateSnapshot(to url: URL) {
+        guard let target else { return }
+        let cpu = vAmigaCPU ?? VAmigaCPURegisters(
+            pc: selectedAddress ?? target.defaultEntryPoints.first ?? target.baseAddress,
+            sr: target.bpState?.sr ?? 0x2700,
+            dataRegisters: target.bpState?.dataRegisters ?? Array(repeating: 0, count: 8),
+            addressRegisters: target.bpState?.addressRegisters ?? Array(repeating: 0, count: 8),
+            usp: target.bpState?.otherStackPointer
+        )
+        let customRegs = target.bpState?.customRegisters.isEmpty == false
+            ? target.bpState!.customRegisters
+            : Array(repeating: 0, count: 256)
+        do {
+            try BPStateWriter.write(chipRAM: target.rawBytes, customRegisters: customRegs, cpu: cpu, to: url)
+            handoffStatusMessage = "Exported bpstate to \(url.lastPathComponent)"
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func handoffToAmigaPlayground(subroutineOnly: Bool) {
+        guard let target, let project, let listing else { return }
+        let subAddr: UInt32? = {
+            guard subroutineOnly, let sel = selectedAddress else { return nil }
+            return listing.subroutines.first { sel >= $0.address && sel < $0.endAddress }?.address
+        }()
+        let asm = SuiteHandoffExporter.exportForAmigaPlayground(
+            image: target,
+            project: project,
+            listing: listing,
+            subroutineAddress: subAddr
+        )
+        let name = subAddr.map { String(format: "sub_%06x", $0) } ?? (target.fileName as NSString).deletingPathExtension
+        switch SuiteHandoffBridge.openInAmigaPlayground(assemblyText: asm, suggestedName: name) {
+        case .success(let url):
+            handoffStatusMessage = "Staged \(url.lastPathComponent) for AmigaPlayground"
+        case .failure(let err):
+            errorMessage = err.localizedDescription
+        }
+    }
+
+    func handoffSelectionToRipDeluxe(length: Int = 4096) {
+        guard let target else { return }
+        let addr = selectedAddress ?? target.baseAddress
+        let available = max(1, min(length, Int(target.endAddress &- addr)))
+        let name = String(format: "%@_%06x", (target.fileName as NSString).deletingPathExtension, addr)
+        switch SuiteHandoffBridge.openInRipDeluxe(
+            image: target,
+            address: addr,
+            length: available,
+            name: name,
+            copperLists: copperLists
+        ) {
+        case .success(let res):
+            handoffStatusMessage = "Staged \(res.manifest.sliceFileName) + manifest for RipDeluxe"
+        case .failure(let err):
+            errorMessage = err.localizedDescription
+        }
+    }
+
+    func openSourceInADFinder() {
+        guard let url = target?.sourceURL else { return }
+        SuiteHandoffBridge.openInADFinder(url: url)
     }
 
     var filteredSubroutines: [HWScanEntry] {

@@ -66,6 +66,33 @@ struct ContentView: View {
             }
 
             ToolbarItemGroup(placement: .primaryAction) {
+                Menu {
+                    Button("Send Subroutine to AmigaPlayground") {
+                        store.handoffToAmigaPlayground(subroutineOnly: true)
+                    }
+                    .disabled(store.listing == nil)
+                    Button("Send Full Assembly to AmigaPlayground") {
+                        store.handoffToAmigaPlayground(subroutineOnly: false)
+                    }
+                    .disabled(store.listing == nil)
+                    Divider()
+                    Button("Send 4 KB Slice to RipDeluxe") {
+                        store.handoffSelectionToRipDeluxe(length: 4096)
+                    }
+                    .disabled(store.target == nil)
+                    Button("Open Source in ADFinder") {
+                        store.openSourceInADFinder()
+                    }
+                    .disabled(store.target?.sourceURL == nil)
+                    Divider()
+                    Button("Export bpstate Snapshot…") {
+                        exportBPStatePanel()
+                    }
+                    .disabled(store.target == nil)
+                } label: {
+                    Label("Handoff", systemImage: "square.and.arrow.up")
+                }
+
                 Button {
                     store.verifyRoundTrip()
                 } label: {
@@ -100,7 +127,7 @@ struct ContentView: View {
                         }
                     }
                     .pickerStyle(.segmented)
-                    .frame(maxWidth: 420)
+                    .frame(maxWidth: 500)
 
                     Spacer()
 
@@ -125,6 +152,8 @@ struct ContentView: View {
                     CopperListView()
                 case .callGraph:
                     CallGraphView()
+                case .ramDiff:
+                    RAMDiffView()
                 case .entropy:
                     EntropyMapView()
                 }
@@ -177,5 +206,13 @@ struct ContentView: View {
             }
         }
         return true
+    }
+
+    private func exportBPStatePanel() {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "bpstate"
+        if panel.runModal() == .OK, let url = panel.url {
+            store.exportBPStateSnapshot(to: url)
+        }
     }
 }

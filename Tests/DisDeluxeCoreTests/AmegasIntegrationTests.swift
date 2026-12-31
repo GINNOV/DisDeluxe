@@ -48,6 +48,22 @@ struct AmegasIntegrationTests {
         #expect(copperRep.instructions.contains { $0.registerName == "DIWSTRT" })
         #expect(copperRep.instructions.contains { $0.registerName == "DIWSTOP" })
         #expect(copperRep.bitplanes.count >= 5)
+
+        let tmpOut = FileManager.default.temporaryDirectory
+            .appendingPathComponent("disdeluxe-stage1-rip-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpOut) }
+        let ripRes = try SuiteHandoffExporter.exportForRipDeluxe(
+            image: image,
+            address: 0x30338,
+            length: 13_210,
+            name: "stage1_splash",
+            outputDirectory: tmpOut,
+            copperLists: [copperRep]
+        )
+        #expect(FileManager.default.fileExists(atPath: ripRes.binaryURL.path))
+        #expect(FileManager.default.fileExists(atPath: ripRes.manifestURL.path))
+        #expect(ripRes.manifest.sliceLength == 13_210)
+        #expect(ripRes.manifest.suggestedKind == "planar")
     }
 
     @Test("pal.bin detects embedded HUNK, filters roots, preserves annotations, and round-trips bit-exact")
@@ -151,5 +167,25 @@ struct AmegasIntegrationTests {
         #expect(bp.pc == 0x30040)
         #expect(bp.sr == 0x2700)
         #expect(bp.addressRegisters[7] == 0xF000)
+
+        // Phase 3: RAMDiffEngine pinpoints a simulated score mutation at $32D6C with pal.bin xrefs
+        let palURL = root.appendingPathComponent("assets/raw/pal.bin")
+        let palImg = try TargetLoader.load(url: palURL, rawBaseAddress: 0x30000, rawEntryPoints: [0x30040])
+        let palProj = DisDeluxeProject.makeDefault(for: palImg)
+        let palListing = FlowAnalyzer.analyze(image: palImg, project: palProj)
+
+        var mutated = image.rawBytes
+        mutated[0x32D6C] = 0x12
+        mutated[0x32D6D] = 0x34
+        let diff = RAMDiffEngine.diff(
+            baseline: image.rawBytes,
+            compare: mutated,
+            baseAddress: 0,
+            project: palProj,
+            listing: palListing
+        )
+        #expect(diff.changedByteCount == 2)
+        #expect(diff.runs.first?.address == 0x32D6C)
+        #expect(!(diff.runs.first?.referencingCodeAddresses.isEmpty ?? true))
     }
 }

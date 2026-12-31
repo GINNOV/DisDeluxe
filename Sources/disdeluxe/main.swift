@@ -22,6 +22,8 @@ guard let command = args.first, args.count >= 2 else {
       disdeluxe anchors <path> [--base 0x30000] [--entry 0x30040] [--category <name>]
       disdeluxe hwscan <path> [--base 0x30000] [--entry 0x30040] [--pure-ram]
       disdeluxe copper <path> [--base 0x30000] [--entry 0x30040] [--addr 0x3013a]
+      disdeluxe ramdiff <baseline> <compare> [--base 0x0] [--project p.disdeluxe]
+      disdeluxe handoff <playground|ripdeluxe> <path> --out <dir> [--base 0x30000] [--entry 0x30040] [--addr 0x30040] [--len 4096]
     \n
     """, stderr)
     exit(1)
@@ -144,6 +146,79 @@ do {
             for row in rep.instructions.prefix(64) {
                 print("  \(BinaryRead.formatHex(row.address))  \(row.mnemonic)  \(row.detail)")
             }
+        }
+
+    case "ramdiff":
+        guard args.count >= 3 else {
+            fputs("Usage: disdeluxe ramdiff <baseline> <compare> [--base 0x0] [--project p.disdeluxe]\n", stderr)
+            exit(1)
+        }
+        let bURL = URL(fileURLWithPath: args[1])
+        let cURL = URL(fileURLWithPath: args[2])
+        let bBytes = try RAMDiffEngine.loadRAMBytes(from: bURL)
+        let cBytes = try RAMDiffEngine.loadRAMBytes(from: cURL)
+        let diffBase = flagValue("--base").flatMap(BinaryRead.parseHexOrDecimal) ?? 0
+        let report = RAMDiffEngine.diff(
+            baseline: bBytes,
+            compare: cBytes,
+            baseAddress: diffBase,
+            baselineName: bURL.lastPathComponent,
+            compareName: cURL.lastPathComponent
+        )
+        print("compared=\(report.comparedByteCount) changed=\(report.changedByteCount) runs=\(report.runs.count)")
+        for run in report.runs.prefix(20) {
+            let bHex = run.beforeBytes.prefix(8).map { String(format: "%02x", $0) }.joined()
+            let aHex = run.afterBytes.prefix(8).map { String(format: "%02x", $0) }.joined()
+            print("  \(BinaryRead.formatHex(run.address)) (+\(run.length) B): \(bHex) -> \(aHex)")
+        }
+
+    case "handoff":
+        guard args.count >= 3, let outPath = flagValue("--out") else {
+            fputs("Usage: disdeluxe handoff <playground|ripdeluxe> <path> --out <dir> [--base 0x30000] [--entry 0x30040] [--addr 0x30040] [--len 4096]\n", stderr)
+            exit(1)
+        }
+        let dest = args[1].lowercased()
+        let srcURL = URL(fileURLWithPath: args[2])
+        let srcImage = try TargetLoader.load(
+            url: srcURL,
+            rawBaseAddress: baseAddr,
+            rawEntryPoints: entryAddr.map { [$0] }
+        )
+        var srcProject = DisDeluxeProject.makeDefault(for: srcImage)
+        if let entryAddr, !srcProject.entryPoints.contains(entryAddr) {
+            srcProject.entryPoints.append(entryAddr)
+        }
+        let srcListing = FlowAnalyzer.analyze(image: srcImage, project: srcProject)
+        let outURL = URL(fileURLWithPath: outPath, isDirectory: true)
+        try FileManager.default.createDirectory(at: outURL, withIntermediateDirectories: true)
+
+        if dest == "playground" || dest == "amiga_playground" {
+            let subAddr = flagValue("--addr").flatMap(BinaryRead.parseHexOrDecimal)
+            let asm = SuiteHandoffExporter.exportForAmigaPlayground(
+                image: srcImage,
+                project: srcProject,
+                listing: srcListing,
+                subroutineAddress: subAddr
+            )
+            let fileURL = outURL.appendingPathComponent("export.s")
+            try asm.write(to: fileURL, atomically: true, encoding: .utf8)
+            print("exported=\(fileURL.path) bytes=\(asm.utf8.count)")
+        } else if dest == "ripdeluxe" {
+            let sliceAddr = flagValue("--addr").flatMap(BinaryRead.parseHexOrDecimal) ?? srcImage.baseAddress
+            let sliceLen = flagValue("--len").flatMap { Int($0) } ?? min(srcImage.rawBytes.count, 4096)
+            let copper = CopperAnalyzer.analyzeAll(image: srcImage, project: srcProject, listing: srcListing)
+            let res = try SuiteHandoffExporter.exportForRipDeluxe(
+                image: srcImage,
+                address: sliceAddr,
+                length: sliceLen,
+                name: String(format: "slice_%06x", sliceAddr),
+                outputDirectory: outURL,
+                copperLists: copper
+            )
+            print("binary=\(res.binaryURL.path) manifest=\(res.manifestURL.path)")
+        } else {
+            fputs("Unknown handoff destination: \(dest)\n", stderr)
+            exit(1)
         }
 
     default:

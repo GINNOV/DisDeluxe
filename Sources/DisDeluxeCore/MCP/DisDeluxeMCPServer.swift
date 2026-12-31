@@ -45,7 +45,10 @@ public final class DisDeluxeMCPServer: Sendable {
         ("hwscan_summary", "Classify every subroutine by direct and transitive hardware boundaries"),
         ("xrefs", "Return incoming/outgoing cross-references and subroutine summary for an address"),
         ("resolve_indirect", "Attach indirect call/jump targets or a jump table definition to a project"),
-        ("disassemble_copper", "Disassemble Copper list(s) with RGB12 palette and bitplane summary")
+        ("disassemble_copper", "Disassemble Copper list(s) with RGB12 palette and bitplane summary"),
+        ("vamiga_run_probe", "Run RetroShell commands against a live vAmiga RPC server"),
+        ("ram_diff", "Diff two RAM dumps or snapshots and correlate changes with code xrefs"),
+        ("export_handoff", "Export assembly for AmigaPlayground or slice+manifest for RipDeluxe")
     ]
 
     public init() {}
@@ -126,6 +129,9 @@ public final class DisDeluxeMCPServer: Sendable {
             case "xrefs": payload = try handleXRefs(arguments)
             case "resolve_indirect": payload = try handleResolveIndirect(arguments)
             case "disassemble_copper": payload = try handleDisassembleCopper(arguments)
+            case "vamiga_run_probe": payload = try handleVAmigaRunProbe(arguments)
+            case "ram_diff": payload = try handleRAMDiff(arguments)
+            case "export_handoff": payload = try handleExportHandoff(arguments)
             default:
                 return toolError("Unknown tool: \(name)")
             }
@@ -646,6 +652,149 @@ public final class DisDeluxeMCPServer: Sendable {
         ]
     }
 
+    private func handleVAmigaRunProbe(_ args: [String: Any]) throws -> [String: Any] {
+        guard let rawCommands = args["commands"] as? [String], !rawCommands.isEmpty else {
+            throw TargetLoaderError.corruptedData("Missing non-empty 'commands' array.")
+        }
+        let host = (args["host"] as? String) ?? "127.0.0.1"
+        let port = (args["port"] as? Int) ?? 8081
+        let timeout = (args["timeout_seconds"] as? Double) ?? 3.0
+        let client = VAmigaRPCClient(host: host, port: port, timeoutSeconds: timeout)
+        let result = VAmigaProbeRunner.run(commands: rawCommands, client: client)
+
+        var cpuPayload: Any = NSNull()
+        if let cpu = result.parsedCPU {
+            cpuPayload = [
+                "pc": BinaryRead.formatHex(cpu.pc),
+                "sr": String(format: "$%04X", cpu.sr),
+                "d_regs": cpu.dataRegisters.map { String(format: "$%08X", $0) },
+                "a_regs": cpu.addressRegisters.map { String(format: "$%08X", $0) }
+            ]
+        }
+
+        return [
+            "connected": result.connected,
+            "host": host,
+            "port": port,
+            "parsed_cpu": cpuPayload,
+            "errors": result.errors,
+            "commands": result.commands.map { rec in
+                [
+                    "command": rec.command,
+                    "response": rec.response,
+                    "error": rec.error as Any,
+                    "duration_ms": rec.durationMs,
+                    "timestamp": rec.timestamp
+                ]
+            }
+        ]
+    }
+
+    private func handleRAMDiff(_ args: [String: Any]) throws -> [String: Any] {
+        let basePath = try requiredString(args, "baseline_path")
+        let compPath = try requiredString(args, "compare_path")
+        let baseAddr = parseOptionalAddr(args["base_address"]) ?? 0
+        let maxRuns = max(1, min(1024, (args["max_runs"] as? Int) ?? 128))
+
+        let baselineURL = URL(fileURLWithPath: basePath)
+        let compareURL = URL(fileURLWithPath: compPath)
+        let baselineBytes = try RAMDiffEngine.loadRAMBytes(from: baselineURL)
+        let compareBytes = try RAMDiffEngine.loadRAMBytes(from: compareURL)
+
+        var project: DisDeluxeProject?
+        var listing: DisassemblyListing?
+        if let projPath = args["project_path"] as? String {
+            project = try DisDeluxeProject.load(from: URL(fileURLWithPath: projPath))
+        }
+        if let targetPath = args["target_path"] as? String {
+            let tBase = project?.baseAddress ?? baseAddr
+            let img = try TargetLoader.load(url: URL(fileURLWithPath: targetPath), rawBaseAddress: tBase, rawEntryPoints: project?.entryPoints)
+            let proj = project ?? DisDeluxeProject.makeDefault(for: img)
+            listing = FlowAnalyzer.analyze(image: img, project: proj)
+            project = proj
+        }
+
+        let report = RAMDiffEngine.diff(
+            baseline: baselineBytes,
+            compare: compareBytes,
+            baseAddress: baseAddr,
+            baselineName: baselineURL.lastPathComponent,
+            compareName: compareURL.lastPathComponent,
+            project: project,
+            listing: listing,
+            maxRuns: maxRuns
+        )
+
+        return [
+            "baseline": report.baselineName,
+            "compare": report.compareName,
+            "base_address": BinaryRead.formatHex(report.baseAddress),
+            "compared_bytes": report.comparedByteCount,
+            "changed_bytes": report.changedByteCount,
+            "run_count": report.runs.count,
+            "runs": report.runs.map { run in
+                [
+                    "address": BinaryRead.formatHex(run.address),
+                    "length": run.length,
+                    "before_hex": run.beforeBytes.map { String(format: "%02x", $0) }.joined(),
+                    "after_hex": run.afterBytes.map { String(format: "%02x", $0) }.joined(),
+                    "label": run.label as Any,
+                    "region": run.regionName as Any,
+                    "xrefs": run.referencingCodeAddresses.map { BinaryRead.formatHex($0) }
+                ]
+            }
+        ]
+    }
+
+    private func handleExportHandoff(_ args: [String: Any]) throws -> [String: Any] {
+        let dest = (try requiredString(args, "destination")).lowercased()
+        let outDir = URL(fileURLWithPath: try requiredString(args, "output_dir"), isDirectory: true)
+        let (image, project) = try loadImageAndProject(args)
+        let listing = FlowAnalyzer.analyze(image: image, project: project)
+
+        try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+
+        if dest == "amiga_playground" || dest == "playground" {
+            let subAddr = parseOptionalAddr(args["subroutine_address"])
+            let asm = SuiteHandoffExporter.exportForAmigaPlayground(
+                image: image,
+                project: project,
+                listing: listing,
+                subroutineAddress: subAddr
+            )
+            let baseName = subAddr.map { String(format: "sub_%06x", $0) } ?? (image.fileName as NSString).deletingPathExtension
+            let outURL = outDir.appendingPathComponent("\(baseName).s")
+            try asm.write(to: outURL, atomically: true, encoding: .utf8)
+            return [
+                "destination": "amiga_playground",
+                "output_path": outURL.path,
+                "byte_count": asm.utf8.count
+            ]
+        } else if dest == "ripdeluxe" || dest == "rip_deluxe" {
+            let sliceAddr = parseOptionalAddr(args["slice_address"]) ?? image.baseAddress
+            let sliceLen = (args["slice_length"] as? Int) ?? min(image.rawBytes.count, 4096)
+            let name = (args["name"] as? String) ?? String(format: "slice_%06x", sliceAddr)
+            let copper = CopperAnalyzer.analyzeAll(image: image, project: project, listing: listing)
+            let res = try SuiteHandoffExporter.exportForRipDeluxe(
+                image: image,
+                address: sliceAddr,
+                length: sliceLen,
+                name: name,
+                outputDirectory: outDir,
+                copperLists: copper
+            )
+            return [
+                "destination": "ripdeluxe",
+                "binary_path": res.binaryURL.path,
+                "manifest_path": res.manifestURL.path,
+                "suggested_kind": res.manifest.suggestedKind,
+                "slice_length": res.manifest.sliceLength
+            ]
+        } else {
+            throw TargetLoaderError.unsupportedFormat("Unknown handoff destination '\(dest)'. Use 'amiga_playground' or 'ripdeluxe'.")
+        }
+    }
+
     // MARK: - Helpers
 
     private func loadImageAndProject(_ args: [String: Any]) throws -> (TargetImage, DisDeluxeProject) {
@@ -919,6 +1068,56 @@ public final class DisDeluxeMCPServer: Sendable {
                         "max_instructions": ["type": "integer"]
                     ],
                     "required": ["path"]
+                ]
+            ],
+            [
+                "name": "vamiga_run_probe",
+                "description": "Send RetroShell commands to a live vAmiga RPC server and return parsed CPU registers and responses.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "commands": ["type": "array", "items": ["type": "string"]],
+                        "host": ["type": "string"],
+                        "port": ["type": "integer"],
+                        "timeout_seconds": ["type": "number"]
+                    ],
+                    "required": ["commands"]
+                ]
+            ],
+            [
+                "name": "ram_diff",
+                "description": "Compare two RAM dumps, bpstate directories, or .uss snapshots and correlate changed bytes with labels and code xrefs.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "baseline_path": ["type": "string"],
+                        "compare_path": ["type": "string"],
+                        "base_address": ["type": "string"],
+                        "target_path": ["type": "string"],
+                        "project_path": ["type": "string"],
+                        "max_runs": ["type": "integer"]
+                    ],
+                    "required": ["baseline_path", "compare_path"]
+                ]
+            ],
+            [
+                "name": "export_handoff",
+                "description": "Export standalone assembly for AmigaPlayground or a raw slice + rip-manifest.json for RipDeluxe.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "destination": ["type": "string", "description": "amiga_playground or ripdeluxe"],
+                        "path": ["type": "string"],
+                        "output_dir": ["type": "string"],
+                        "base_address": ["type": "string"],
+                        "entry_point": ["type": "string"],
+                        "project_path": ["type": "string"],
+                        "subroutine_address": ["type": "string"],
+                        "slice_address": ["type": "string"],
+                        "slice_length": ["type": "integer"],
+                        "name": ["type": "string"]
+                    ],
+                    "required": ["destination", "path", "output_dir"]
                 ]
             ]
         ]
