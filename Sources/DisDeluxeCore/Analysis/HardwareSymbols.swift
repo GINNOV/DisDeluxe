@@ -15,18 +15,23 @@ public enum HardwareTag: String, Codable, Sendable, CaseIterable, Hashable {
 public enum HardwareSymbols {
     public static func isHardwareAddress(_ addr: UInt32) -> Bool {
         let masked = addr & 0x00FF_FFFF
-        return (masked >= 0x00DF_F000 && masked <= 0x00DF_F1FE)
+        return (masked >= 0x00DF_F000 && masked <= 0x00DF_F1FF)
             || (masked >= 0x00BF_D000 && masked <= 0x00BF_EF01)
     }
 
     public static func customRegisterName(for offset: UInt16) -> String? {
-        customRegisters[offset]
+        if (offset & 1) == 0 {
+            return customRegisters[offset]
+        }
+        guard let base = customRegisters[offset & ~1] else { return nil }
+        return "\(base)+1"
     }
 
     public static func name(forAddress address: UInt32) -> String? {
         let masked = address & 0x00FF_FFFF
-        if masked >= 0x00DF_F000 && masked <= 0x00DF_F1FE {
-            return customRegisters[UInt16(masked - 0x00DF_F000)]
+        if masked >= 0x00DF_F000 && masked <= 0x00DF_F1FF {
+            let off = UInt16(masked - 0x00DF_F000)
+            return customRegisterName(for: off)
         }
         return ciaRegisters[masked]
     }
@@ -35,10 +40,39 @@ public enum HardwareSymbols {
         knownLVOs[offset]
     }
 
+    public static func lvoContextHint(forOffset offset: Int16) -> String? {
+        lvoContextHints[offset]
+    }
+
+    public static func description(forAddress address: UInt32) -> String? {
+        let masked = address & 0x00FF_FFFF
+        if masked >= 0x00DF_F000 && masked <= 0x00DF_F1FF {
+            let evenOff = UInt16((masked - 0x00DF_F000) & ~1)
+            let isOdd = ((masked - 0x00DF_F000) & 1) != 0
+            guard let desc = customDescriptions[evenOff] else {
+                if evenOff >= 0x180 && evenOff <= 0x1BE {
+                    let idx = (evenOff - 0x180) / 2
+                    return "Palette color register \(idx) (12-bit RGB)"
+                }
+                if evenOff >= 0x0A0 && evenOff <= 0x0DF {
+                    let ch = (evenOff - 0x0A0) / 0x10
+                    return "Paula audio channel \(ch) register"
+                }
+                return nil
+            }
+            return isOdd ? "\(desc) (low byte)" : desc
+        }
+        return ciaDescriptions[masked]
+    }
+
+    public static func lvoDescription(forOffset offset: Int16) -> String? {
+        lvoDescriptions[offset]
+    }
+
     public static func tag(forAddress address: UInt32) -> HardwareTag? {
         let masked = address & 0x00FF_FFFF
-        if masked >= 0x00DF_F000 && masked <= 0x00DF_F1FE {
-            let off = masked - 0x00DF_F000
+        if masked >= 0x00DF_F000 && masked <= 0x00DF_F1FF {
+            let off = (masked - 0x00DF_F000) & ~1
             switch off {
             case 0x004, 0x006: return .display
             case 0x00A, 0x00C, 0x00E, 0x012, 0x014, 0x016, 0x034, 0x098: return .inputCollision
@@ -47,7 +81,7 @@ public enum HardwareSymbols {
             case 0x02E, 0x080...0x08A: return .copper
             case 0x0A0...0x0DF: return .paula
             case 0x01C, 0x01E, 0x096, 0x09A, 0x09C: return .irqDMA
-            case 0x08E...0x094, 0x0E0...0x110, 0x120...0x1BE: return .display
+            case 0x08E...0x094, 0x0E0...0x11A, 0x120...0x1BE: return .display
             default: return .display
             }
         }
@@ -127,6 +161,9 @@ public enum HardwareSymbols {
 
     public static let knownLVOs: [Int16: String] = [
         -30: "Supervisor",
+        -36: "Close",
+        -42: "Read",
+        -48: "Write",
         -120: "Disable",
         -126: "Enable",
         -132: "Forbid",
@@ -134,6 +171,9 @@ public enum HardwareSymbols {
         -198: "AllocMem",
         -204: "AllocAbs",
         -210: "FreeMem",
+        -222: "LoadView",
+        -228: "WaitBlit",
+        -270: "WaitTOF",
         -294: "FindTask",
         -306: "SetSignal",
         -318: "Wait",
@@ -146,5 +186,86 @@ public enum HardwareSymbols {
         -462: "SendIO",
         -474: "WaitIO",
         -552: "OpenLibrary"
+    ]
+
+    public static let lvoContextHints: [Int16: String] = [
+        -30: "exec: Supervisor / dos: Open",
+        -198: "exec: AllocMem / dos: Delay",
+        -456: "exec: DoIO / graphics: OwnBlitter",
+        -462: "exec: SendIO / graphics: DisownBlitter"
+    ]
+
+    private static let customDescriptions: [UInt16: String] = [
+        0x002: "DMA control and Blitter busy status (read)",
+        0x004: "Vertical beam position high bits & LOF (PAL/NTSC)",
+        0x006: "Vertical and horizontal beam position (timing / RNG)",
+        0x00A: "Joystick/mouse port 0 counters",
+        0x00C: "Joystick/mouse port 1 counters",
+        0x00E: "Sprite and playfield collision status (cleared on read)",
+        0x016: "Pot port / right mouse button state (read)",
+        0x01A: "Disk DMA data byte & sync status",
+        0x01C: "Interrupt enable bits (read)",
+        0x01E: "Interrupt request bits (read; bit 5 = VERTB)",
+        0x020: "Disk DMA buffer pointer (high)",
+        0x022: "Disk DMA buffer pointer (low)",
+        0x024: "Disk DMA length and write flag",
+        0x02E: "Copper control register (CDANG)",
+        0x034: "Pot port direction and output",
+        0x040: "Blitter control 0 (minterm, shifts, DMA enables)",
+        0x042: "Blitter control 1 (line mode, fill, B shift)",
+        0x058: "Blitter size and start trigger",
+        0x07E: "Disk MFM sync pattern (typically $4489)",
+        0x080: "Copper list 1 pointer (high)",
+        0x082: "Copper list 1 pointer (low)",
+        0x084: "Copper list 2 pointer (high)",
+        0x086: "Copper list 2 pointer (low)",
+        0x088: "Strobe to restart Copper list 1",
+        0x08A: "Strobe to restart Copper list 2",
+        0x08E: "Display window start (VSTRT/HSTRT)",
+        0x090: "Display window stop (VSTOP/HSTOP)",
+        0x092: "Bitplane DMA data fetch start",
+        0x094: "Bitplane DMA data fetch stop",
+        0x096: "DMA control write (bit 15 = set/clear)",
+        0x098: "Collision control mask",
+        0x09A: "Interrupt enable write (bit 15 = set/clear)",
+        0x09C: "Interrupt request write (bit 15 = set/clear)",
+        0x09E: "Audio, disk, and UART control",
+        0x100: "Bitplane control 0 (depth, hires, interlace, HAM)",
+        0x102: "Bitplane control 1 (horizontal scroll delays)",
+        0x104: "Bitplane control 2 (sprite/playfield priority)",
+        0x108: "Odd bitplane modulo",
+        0x10A: "Even bitplane modulo",
+        0x1DC: "Beam counter control (ECS/AGA PAL/NTSC switch)"
+    ]
+
+    private static let ciaDescriptions: [UInt32: String] = [
+        0x00BF_E001: "CIA-A Port A (fire/LMB bits 6-7, LED/overlay bit 0)",
+        0x00BF_E101: "CIA-A Port B (parallel port)",
+        0x00BF_ED01: "CIA-A interrupt control register",
+        0x00BF_D000: "CIA-B Port A (serial control, disk busy)",
+        0x00BF_D100: "CIA-B Port B (floppy motor, drive select, step/dir)",
+        0x00BF_DD00: "CIA-B interrupt control register"
+    ]
+
+    private static let lvoDescriptions: [Int16: String] = [
+        -30: "Execute function in supervisor mode (exec) / Open file (dos)",
+        -120: "Disable interrupts",
+        -126: "Re-enable interrupts",
+        -132: "Forbid task switching",
+        -138: "Permit task switching",
+        -198: "Allocate memory block (exec) / Delay (dos)",
+        -204: "Allocate memory at absolute address",
+        -210: "Free allocated memory block",
+        -222: "Install Intuition/graphics View",
+        -228: "Wait for Blitter idle",
+        -270: "Wait for top of video frame",
+        -294: "Locate task by name",
+        -414: "Close library",
+        -444: "Open device",
+        -450: "Close device",
+        -456: "Synchronous I/O request (exec) / OwnBlitter (graphics)",
+        -462: "Asynchronous I/O request (exec) / DisownBlitter (graphics)",
+        -474: "Wait for asynchronous I/O completion",
+        -552: "Open library with version"
     ]
 }

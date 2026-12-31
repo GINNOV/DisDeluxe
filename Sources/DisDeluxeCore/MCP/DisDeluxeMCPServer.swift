@@ -40,7 +40,12 @@ public final class DisDeluxeMCPServer: Sendable {
         ("set_comment", "Set or remove a comment or banner at an address in a .disdeluxe project"),
         ("verify_roundtrip", "Emit asm, run vasmm68k_mot -no-opt, and report byte-exact match or diffs"),
         ("import_ira_config", "Import an IRA .cnf file into a .disdeluxe project"),
-        ("export_ira_config", "Export a .disdeluxe project to IRA .cnf format")
+        ("export_ira_config", "Export a .disdeluxe project to IRA .cnf format"),
+        ("search_anchors", "Find semantic anchors (VPOSR, VHPOSR, AUDx, COPxLC, CLXDAT, disk, LVOs)"),
+        ("hwscan_summary", "Classify every subroutine by direct and transitive hardware boundaries"),
+        ("xrefs", "Return incoming/outgoing cross-references and subroutine summary for an address"),
+        ("resolve_indirect", "Attach indirect call/jump targets or a jump table definition to a project"),
+        ("disassemble_copper", "Disassemble Copper list(s) with RGB12 palette and bitplane summary")
     ]
 
     public init() {}
@@ -116,6 +121,11 @@ public final class DisDeluxeMCPServer: Sendable {
             case "verify_roundtrip": payload = try handleVerifyRoundTrip(arguments)
             case "import_ira_config": payload = try handleImportIRAConfig(arguments)
             case "export_ira_config": payload = try handleExportIRAConfig(arguments)
+            case "search_anchors": payload = try handleSearchAnchors(arguments)
+            case "hwscan_summary": payload = try handleHWScanSummary(arguments)
+            case "xrefs": payload = try handleXRefs(arguments)
+            case "resolve_indirect": payload = try handleResolveIndirect(arguments)
+            case "disassemble_copper": payload = try handleDisassembleCopper(arguments)
             default:
                 return toolError("Unknown tool: \(name)")
             }
@@ -405,6 +415,237 @@ public final class DisDeluxeMCPServer: Sendable {
         return ["cnf": cnfText]
     }
 
+    private func handleSearchAnchors(_ args: [String: Any]) throws -> [String: Any] {
+        let (image, project) = try loadImageAndProject(args)
+        let listing = FlowAnalyzer.analyze(image: image, project: project)
+        let allAnchors = SemanticAnchorScanner.scan(image: image, project: project, listing: listing)
+
+        let categoryFilter = (args["category"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let filtered = allAnchors.filter { anchor in
+            guard let categoryFilter, !categoryFilter.isEmpty else { return true }
+            return anchor.category.rawValue.lowercased().contains(categoryFilter)
+                || String(describing: anchor.category).lowercased() == categoryFilter
+        }
+
+        var counts: [String: Int] = [:]
+        for a in allAnchors {
+            counts[a.category.rawValue, default: 0] += 1
+        }
+
+        return [
+            "target": image.fileName,
+            "total_anchors": allAnchors.count,
+            "returned": filtered.count,
+            "counts_by_category": counts,
+            "anchors": filtered.map { a in
+                [
+                    "address": BinaryRead.formatHex(a.address),
+                    "subroutine": a.subroutineAddress.map { BinaryRead.formatHex($0) } as Any,
+                    "category": a.category.rawValue,
+                    "register": a.registerName,
+                    "detail": a.detail,
+                    "instruction": a.instructionText
+                ]
+            }
+        ]
+    }
+
+    private func handleHWScanSummary(_ args: [String: Any]) throws -> [String: Any] {
+        let (image, project) = try loadImageAndProject(args)
+        let listing = FlowAnalyzer.analyze(image: image, project: project)
+        let report = HWScanAnalyzer.analyze(listing: listing, project: project)
+
+        let pureRAMOnly = (args["pure_ram_only"] as? Bool) ?? false
+        let tagFilter = (args["tag"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        let filtered = report.entries.filter { entry in
+            if pureRAMOnly && !entry.isPureRAM { return false }
+            if let tagFilter, !tagFilter.isEmpty {
+                let matches = entry.transitiveTags.contains { $0.rawValue.lowercased().contains(tagFilter) }
+                    || (tagFilter.contains("pure") && entry.isPureRAM)
+                if !matches { return false }
+            }
+            return true
+        }
+
+        var tagCounts: [String: Int] = [:]
+        for (k, v) in report.countsByTag {
+            tagCounts[k.rawValue] = v
+        }
+
+        return [
+            "target": image.fileName,
+            "subroutine_count": report.entries.count,
+            "pure_ram_count": report.pureRAMCount,
+            "hardware_touching_count": report.hardwareTouchingCount,
+            "unresolved_indirect_count": report.unresolvedIndirectCount,
+            "counts_by_tag": tagCounts,
+            "returned": filtered.count,
+            "subroutines": filtered.map { entry in
+                [
+                    "address": BinaryRead.formatHex(entry.address),
+                    "name": entry.name,
+                    "end_address": BinaryRead.formatHex(entry.endAddress),
+                    "instruction_count": entry.instructionCount,
+                    "direct_tags": entry.directTags.map(\.rawValue),
+                    "transitive_tags": entry.transitiveTags.map(\.rawValue),
+                    "is_pure_ram": entry.isPureRAM,
+                    "callers": entry.callers.map { BinaryRead.formatHex($0) },
+                    "callees": entry.callees.map { BinaryRead.formatHex($0) },
+                    "unresolved_indirects": entry.unresolvedIndirects.map { BinaryRead.formatHex($0) }
+                ]
+            }
+        ]
+    }
+
+    private func handleXRefs(_ args: [String: Any]) throws -> [String: Any] {
+        let (image, project) = try loadImageAndProject(args)
+        let address = try requiredAddr(args, "address")
+        let listing = FlowAnalyzer.analyze(image: image, project: project)
+        let report = HWScanAnalyzer.analyze(listing: listing, project: project)
+
+        let incoming = (listing.xrefsTo[address] ?? []).map {
+            ["from": BinaryRead.formatHex($0.from), "to": BinaryRead.formatHex($0.to), "kind": $0.kind.rawValue]
+        }
+        let outgoing = (listing.xrefsFrom[address] ?? []).map {
+            ["from": BinaryRead.formatHex($0.from), "to": BinaryRead.formatHex($0.to), "kind": $0.kind.rawValue]
+        }
+
+        var result: [String: Any] = [
+            "address": BinaryRead.formatHex(address),
+            "label": listing.resolvedLabel(at: address, project: project) as Any,
+            "incoming": incoming,
+            "outgoing": outgoing
+        ]
+        if let sub = report.entries.first(where: { $0.address == address }) {
+            result["subroutine"] = [
+                "name": sub.name,
+                "instruction_count": sub.instructionCount,
+                "direct_tags": sub.directTags.map(\.rawValue),
+                "transitive_tags": sub.transitiveTags.map(\.rawValue),
+                "is_pure_ram": sub.isPureRAM,
+                "callers": sub.callers.map { BinaryRead.formatHex($0) },
+                "callees": sub.callees.map { BinaryRead.formatHex($0) },
+                "unresolved_indirects": sub.unresolvedIndirects.map { BinaryRead.formatHex($0) }
+            ]
+        }
+        return result
+    }
+
+    private func handleResolveIndirect(_ args: [String: Any]) throws -> [String: Any] {
+        let projectPath = try requiredString(args, "project_path")
+        let projectURL = URL(fileURLWithPath: projectPath)
+        var project = try DisDeluxeProject.load(from: projectURL)
+        let callAddr = try requiredAddr(args, "call_address")
+
+        var addedTargets: [UInt32] = []
+        if let rawTargets = args["targets"] as? [Any] {
+            for item in rawTargets {
+                if let addr = parseOptionalAddr(item) {
+                    addedTargets.append(addr)
+                }
+            }
+            if !addedTargets.isEmpty {
+                project.addIndirectTargets(addedTargets, at: callAddr)
+            }
+        }
+
+        if let jtDict = args["jump_table"] as? [String: Any],
+           let tableAddr = parseOptionalAddr(jtDict["table_address"]),
+           let baseAddr = parseOptionalAddr(jtDict["base_address"]),
+           let count = jtDict["count"] as? Int, count > 0 {
+            let entrySizeRaw = (jtDict["entry_size"] as? String)?.lowercased() ?? "word"
+            let entrySize: JumpTableEntrySize = entrySizeRaw == "byte" ? .byte : (entrySizeRaw == "long" ? .long : .word)
+            project.jumpTables.removeAll { $0.tableAddress == tableAddr }
+            project.jumpTables.append(JumpTableDef(
+                tableAddress: tableAddr,
+                baseAddress: baseAddr,
+                entrySize: entrySize,
+                count: count
+            ))
+            let end = tableAddr &+ UInt32(count * entrySize.byteCount)
+            project.reclassify(range: tableAddr..<end, to: .jumpTable)
+        }
+
+        try project.save(to: projectURL)
+
+        var response: [String: Any] = [
+            "project_path": projectPath,
+            "call_address": BinaryRead.formatHex(callAddr),
+            "targets": (project.indirectTargets[callAddr] ?? []).map { BinaryRead.formatHex($0) }
+        ]
+
+        if let targetPath = args["path"] as? String {
+            let image = try TargetLoader.load(
+                url: URL(fileURLWithPath: targetPath),
+                rawBaseAddress: project.baseAddress,
+                rawEntryPoints: project.entryPoints
+            )
+            let listing = FlowAnalyzer.analyze(image: image, project: project)
+            let hw = HWScanAnalyzer.analyze(listing: listing, project: project)
+            response["subroutine_count"] = listing.subroutines.count
+            response["instruction_count"] = listing.instructions.count
+            response["remaining_unresolved_indirects"] = hw.unresolvedIndirectCount
+        }
+        return response
+    }
+
+    private func handleDisassembleCopper(_ args: [String: Any]) throws -> [String: Any] {
+        let (image, project) = try loadImageAndProject(args)
+        let maxInst = max(1, min(2048, (args["max_instructions"] as? Int) ?? 512))
+
+        let reports: [CopperListReport]
+        if let explicitAddr = parseOptionalAddr(args["address"]) {
+            if let rep = CopperAnalyzer.analyze(at: explicitAddr, in: image, maxInstructions: maxInst) {
+                reports = [rep]
+            } else {
+                throw TargetLoaderError.corruptedData("Cannot decode Copper list at \(BinaryRead.formatHex(explicitAddr)).")
+            }
+        } else {
+            let listing = FlowAnalyzer.analyze(image: image, project: project)
+            reports = CopperAnalyzer.analyzeAll(image: image, project: project, listing: listing)
+        }
+
+        return [
+            "target": image.fileName,
+            "copper_list_count": reports.count,
+            "copper_lists": reports.map { rep in
+                [
+                    "start_address": BinaryRead.formatHex(rep.startAddress),
+                    "end_address": BinaryRead.formatHex(rep.endAddress),
+                    "label": rep.sourceLabel,
+                    "move_count": rep.moveCount,
+                    "wait_count": rep.waitCount,
+                    "terminated_by_end": rep.terminatedByEnd,
+                    "bitplane_depth": rep.bitplaneDepth as Any,
+                    "hires": rep.isHires,
+                    "interlaced": rep.isInterlaced,
+                    "ham": rep.isHAM,
+                    "diwstrt": rep.diwstrt.map { String(format: "$%04X", $0) } as Any,
+                    "diwstop": rep.diwstop.map { String(format: "$%04X", $0) } as Any,
+                    "ddfstrt": rep.ddfstrt.map { String(format: "$%04X", $0) } as Any,
+                    "ddfstop": rep.ddfstop.map { String(format: "$%04X", $0) } as Any,
+                    "palette": rep.palette.map {
+                        ["index": $0.index, "rgb12": String(format: "$%03X", $0.rgb12), "address": BinaryRead.formatHex($0.address)]
+                    },
+                    "bitplanes": rep.bitplanes.map {
+                        ["plane": $0.plane, "address": $0.combinedAddress.map { BinaryRead.formatHex($0) } as Any]
+                    },
+                    "instructions": rep.instructions.map { row in
+                        [
+                            "address": BinaryRead.formatHex(row.address),
+                            "words": String(format: "%04x %04x", row.word1, row.word2),
+                            "mnemonic": row.mnemonic,
+                            "register": row.registerName as Any,
+                            "detail": row.detail,
+                            "rgb12": row.colorRGB12.map { String(format: "$%03X", $0) } as Any
+                        ]
+                    }
+                ]
+            }
+        ]
+    }
+
     // MARK: - Helpers
 
     private func loadImageAndProject(_ args: [String: Any]) throws -> (TargetImage, DisDeluxeProject) {
@@ -589,6 +830,95 @@ public final class DisDeluxeMCPServer: Sendable {
                         "output_path": ["type": "string"]
                     ],
                     "required": ["project_path"]
+                ]
+            ],
+            [
+                "name": "search_anchors",
+                "description": "Scan a target for semantic hardware and OS anchors (VPOSR, VHPOSR, AUDx, COPxLC, CLXDAT, input, IRQ/DMA, blitter, disk, LVOs).",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "path": ["type": "string"],
+                        "base_address": ["type": "string"],
+                        "entry_point": ["type": "string"],
+                        "project_path": ["type": "string"],
+                        "cnf_path": ["type": "string"],
+                        "category": ["type": "string"]
+                    ],
+                    "required": ["path"]
+                ]
+            ],
+            [
+                "name": "hwscan_summary",
+                "description": "Classify every subroutine by direct and transitive hardware boundaries (Pure RAM vs Blitter/Copper/Paula/Input/IRQ/Disk/OS).",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "path": ["type": "string"],
+                        "base_address": ["type": "string"],
+                        "entry_point": ["type": "string"],
+                        "project_path": ["type": "string"],
+                        "cnf_path": ["type": "string"],
+                        "tag": ["type": "string"],
+                        "pure_ram_only": ["type": "boolean"]
+                    ],
+                    "required": ["path"]
+                ]
+            ],
+            [
+                "name": "xrefs",
+                "description": "Return incoming and outgoing cross-references and subroutine summary for an address.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "path": ["type": "string"],
+                        "address": ["type": "string"],
+                        "base_address": ["type": "string"],
+                        "entry_point": ["type": "string"],
+                        "project_path": ["type": "string"],
+                        "cnf_path": ["type": "string"]
+                    ],
+                    "required": ["path", "address"]
+                ]
+            ],
+            [
+                "name": "resolve_indirect",
+                "description": "Attach resolved indirect call/jump targets or a jump table definition to a .disdeluxe project.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "project_path": ["type": "string"],
+                        "call_address": ["type": "string"],
+                        "targets": ["type": "array", "items": ["type": "string"]],
+                        "jump_table": [
+                            "type": "object",
+                            "properties": [
+                                "table_address": ["type": "string"],
+                                "base_address": ["type": "string"],
+                                "entry_size": ["type": "string"],
+                                "count": ["type": "integer"]
+                            ]
+                        ],
+                        "path": ["type": "string"]
+                    ],
+                    "required": ["project_path", "call_address"]
+                ]
+            ],
+            [
+                "name": "disassemble_copper",
+                "description": "Disassemble Copper list(s) with decoded RGB12 palette, BPLCON0 summary, and bitplane pointers.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "path": ["type": "string"],
+                        "address": ["type": "string"],
+                        "base_address": ["type": "string"],
+                        "entry_point": ["type": "string"],
+                        "project_path": ["type": "string"],
+                        "cnf_path": ["type": "string"],
+                        "max_instructions": ["type": "integer"]
+                    ],
+                    "required": ["path"]
                 ]
             ]
         ]

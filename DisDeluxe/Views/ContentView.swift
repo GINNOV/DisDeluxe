@@ -100,7 +100,7 @@ struct ContentView: View {
                         }
                     }
                     .pickerStyle(.segmented)
-                    .frame(maxWidth: 280)
+                    .frame(maxWidth: 420)
 
                     Spacer()
 
@@ -121,6 +121,10 @@ struct ContentView: View {
                     DisassemblyCanvasView()
                 case .hex:
                     HexView()
+                case .copper:
+                    CopperListView()
+                case .callGraph:
+                    CallGraphView()
                 case .entropy:
                     EntropyMapView()
                 }

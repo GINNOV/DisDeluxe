@@ -113,15 +113,58 @@ struct NavigatorSidebarView: View {
                 }
             }
 
-            if let listing = store.listing, !listing.subroutines.isEmpty {
-                Section("Subroutines (\(listing.subroutines.count))") {
-                    ForEach(listing.subroutines) { sub in
-                        Button {
-                            store.navigate(to: sub.address)
+            if !store.anchors.isEmpty {
+                Section("Semantic Anchors (\(store.anchors.count))") {
+                    let grouped = Dictionary(grouping: store.anchors, by: \.category)
+                    ForEach(AnchorCategory.allCases.filter { grouped[$0] != nil }, id: \.self) { category in
+                        let items = grouped[category] ?? []
+                        DisclosureGroup {
+                            ForEach(items.prefix(30)) { anchor in
+                                Button {
+                                    store.navigate(to: anchor.address)
+                                    store.activeCanvasTab = .disassembly
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Text(BinaryRead.formatHex(anchor.address))
+                                            .font(.system(.caption2, design: .monospaced))
+                                            .foregroundStyle(DisDeluxeTheme.accentCyan)
+                                        Text(anchor.registerName)
+                                            .font(.system(.caption2, design: .monospaced).weight(.semibold))
+                                        Spacer()
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                                .help(anchor.instructionText)
+                            }
                         } label: {
                             HStack {
+                                Text(category.rawValue)
+                                    .font(.caption.weight(.semibold))
+                                Spacer()
+                                Text("\(items.count)")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let hwScan = store.hwScan, !hwScan.entries.isEmpty {
+                let subs = store.filteredSubroutines
+                Section {
+                    ForEach(subs) { sub in
+                        Button {
+                            store.navigate(to: sub.address)
+                            store.focusedCallGraphAddress = sub.address
+                        } label: {
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(sub.isPureRAM ? DisDeluxeTheme.statusGreen : (sub.unresolvedIndirects.isEmpty ? DisDeluxeTheme.accentCyan : DisDeluxeTheme.accentOrange))
+                                    .frame(width: 6, height: 6)
                                 Text(sub.name)
                                     .font(.system(.caption, design: .monospaced))
+                                    .lineLimit(1)
                                 Spacer()
                                 Text("\(sub.instructionCount)")
                                     .font(.caption2)
@@ -129,6 +172,35 @@ struct NavigatorSidebarView: View {
                             }
                         }
                         .buttonStyle(.plain)
+                        .help(sub.isPureRAM ? "Pure RAM" : sub.transitiveTags.map(\.rawValue).joined(separator: ", "))
+                    }
+                } header: {
+                    HStack {
+                        Text("Subroutines (\(subs.count)/\(hwScan.entries.count))")
+                        Spacer()
+                        Menu {
+                            Button("All") {
+                                store.selectedHWTagFilter = nil
+                                store.selectedPureRAMOnly = false
+                            }
+                            Button("Pure RAM (\(hwScan.pureRAMCount))") {
+                                store.selectedHWTagFilter = .pureRAM
+                                store.selectedPureRAMOnly = true
+                            }
+                            Divider()
+                            ForEach(HardwareTag.allCases.filter { $0 != .pureRAM }, id: \.self) { tag in
+                                Button("\(tag.rawValue) (\(hwScan.countsByTag[tag] ?? 0))") {
+                                    store.selectedHWTagFilter = tag
+                                    store.selectedPureRAMOnly = false
+                                }
+                            }
+                        } label: {
+                            Image(systemName: store.selectedHWTagFilter == nil ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(store.selectedHWTagFilter == nil ? .secondary : DisDeluxeTheme.accentCyan)
+                        }
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
                     }
                 }
             }

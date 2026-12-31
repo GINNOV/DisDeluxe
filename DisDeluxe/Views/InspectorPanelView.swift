@@ -6,6 +6,7 @@ struct InspectorPanelView: View {
     @State private var labelDraft: String = ""
     @State private var commentDraft: String = ""
     @State private var bannerDraft: String = ""
+    @State private var indirectDraft: String = ""
 
     var body: some View {
         ScrollView {
@@ -22,6 +23,39 @@ struct InspectorPanelView: View {
                             if let hwName = HardwareSymbols.name(forAddress: addr) {
                                 LabeledContent("Register", value: hwName)
                                     .font(.system(.caption, design: .monospaced))
+                                if let desc = HardwareSymbols.description(forAddress: addr) {
+                                    Text(desc)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            if let inst = store.listing?.instructions[addr] {
+                                let hwAddrs = store.listing?.allHardwareAddresses(at: addr) ?? []
+                                ForEach(hwAddrs, id: \.self) { hw in
+                                    if let name = HardwareSymbols.name(forAddress: hw) {
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            Text("\(name) (\(BinaryRead.formatHex(hw)))")
+                                                .font(.system(.caption2, design: .monospaced).weight(.semibold))
+                                                .foregroundStyle(DisDeluxeTheme.accentCyan)
+                                            if let desc = HardwareSymbols.description(forAddress: hw) {
+                                                Text(desc)
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                        }
+                                    }
+                                }
+                                if let lvo = inst.lvoOffset {
+                                    let lvoName = HardwareSymbols.lvoName(forOffset: lvo) ?? "LVO(\(lvo))"
+                                    Text("\(lvoName) (\(lvo))")
+                                        .font(.system(.caption2, design: .monospaced).weight(.semibold))
+                                        .foregroundStyle(DisDeluxeTheme.accentCyan)
+                                    if let hint = HardwareSymbols.lvoContextHint(forOffset: lvo) ?? HardwareSymbols.lvoDescription(forOffset: lvo) {
+                                        Text(hint)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
                             }
                             if let ov = store.project?.regionOverride(at: addr) {
                                 LabeledContent("Region", value: ov.kind.displayName)
@@ -80,6 +114,43 @@ struct InspectorPanelView: View {
                                     .onSubmit { store.updateBanner(bannerDraft, at: addr) }
                                 Button("Set") { store.updateBanner(bannerDraft, at: addr) }
                                     .controlSize(.small)
+                            }
+                        }
+                    }
+
+                    if let inst = store.listing?.instructions[addr],
+                       inst.flow == .indirectCall || inst.flow == .indirectBranch {
+                        GroupBox("Indirect Targets") {
+                            VStack(alignment: .leading, spacing: 8) {
+                                let resolved = store.project?.indirectTargets[addr] ?? []
+                                if !resolved.isEmpty {
+                                    ForEach(resolved, id: \.self) { targetAddr in
+                                        HStack {
+                                            Button(BinaryRead.formatHex(targetAddr)) {
+                                                store.navigate(to: targetAddr)
+                                            }
+                                            .font(.system(.caption, design: .monospaced))
+                                            .foregroundStyle(DisDeluxeTheme.accentCyan)
+                                            .buttonStyle(.plain)
+                                            Spacer()
+                                            Button {
+                                                store.removeIndirectTarget(at: addr, target: targetAddr)
+                                            } label: {
+                                                Image(systemName: "xmark.circle")
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                    }
+                                }
+                                HStack {
+                                    TextField("$30dca, $316e6", text: $indirectDraft)
+                                        .textFieldStyle(.roundedBorder)
+                                        .font(.system(.caption, design: .monospaced))
+                                        .onSubmit { applyIndirect(at: addr) }
+                                    Button("Resolve") { applyIndirect(at: addr) }
+                                        .controlSize(.small)
+                                }
                             }
                         }
                     }
@@ -160,5 +231,16 @@ struct InspectorPanelView: View {
         labelDraft = project.labels[address] ?? ""
         commentDraft = project.comments[address] ?? ""
         bannerDraft = project.banners[address] ?? ""
+        indirectDraft = ""
+    }
+
+    private func applyIndirect(at address: UInt32) {
+        let parsed = indirectDraft
+            .replacingOccurrences(of: ",", with: " ")
+            .split(whereSeparator: \.isWhitespace)
+            .compactMap { BinaryRead.parseHexOrDecimal(String($0)) }
+        guard !parsed.isEmpty else { return }
+        store.resolveIndirect(at: address, targets: parsed)
+        indirectDraft = ""
     }
 }

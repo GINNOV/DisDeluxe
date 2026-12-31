@@ -41,6 +41,13 @@ struct AmegasIntegrationTests {
             let result = RoundTripVerifier.verify(image: image, project: project, listing: listing)
             #expect(result.matched, "stage1.bin mismatch: \(result.mismatches.first.map { "\($0)" } ?? result.vasmOutput)")
         }
+
+        let copperRep = try #require(CopperAnalyzer.analyze(at: 0x3013A, in: image))
+        #expect(copperRep.instructions.contains { $0.registerName == "DMACON" })
+        #expect(copperRep.instructions.contains { $0.registerName == "BPLCON0" })
+        #expect(copperRep.instructions.contains { $0.registerName == "DIWSTRT" })
+        #expect(copperRep.instructions.contains { $0.registerName == "DIWSTOP" })
+        #expect(copperRep.bitplanes.count >= 5)
     }
 
     @Test("pal.bin detects embedded HUNK, filters roots, preserves annotations, and round-trips bit-exact")
@@ -90,9 +97,35 @@ struct AmegasIntegrationTests {
         #expect(project.comments[0x30040] == "Amegas PAL entry")
 
         let listing = FlowAnalyzer.analyze(image: image, project: project)
+
+        // Phase 2: Semantic anchors across hardware categories & LVO calls
+        let anchors = SemanticAnchorScanner.scan(image: image, project: project, listing: listing)
+        let categories = Set(anchors.map(\.category))
+        #expect(categories.contains(.irqDma))
+        #expect(categories.contains(.collision))
+        #expect(categories.contains(.input))
+        #expect(categories.contains(.audio))
+        #expect(categories.contains(.copper))
+        #expect(categories.contains(.blitter))
+        #expect(categories.contains(.osLvo))
+        #expect(anchors.contains { $0.registerName == "INTREQR+1" || $0.registerName == "INTREQR" || $0.registerName == "DMACON" })
+
+        // Phase 2: HWScan detects unresolved indirect $030794 jsr (a5)
+        let hwBefore = HWScanAnalyzer.analyze(listing: listing, project: project)
+        #expect(hwBefore.hardwareTouchingCount > 0)
+        #expect(hwBefore.pureRAMCount > 0)
+        #expect(hwBefore.entries.flatMap(\.unresolvedIndirects).contains(0x30794))
+
+        // Resolving $030794 unlocks new handlers and preserves 100% bit-exact round-trip
+        project.addIndirectTargets([0x30DCA, 0x316E6, 0x318FC, 0x319C0], at: 0x30794)
+        let resolvedListing = FlowAnalyzer.analyze(image: image, project: project)
+        let hwAfter = HWScanAnalyzer.analyze(listing: resolvedListing, project: project)
+        #expect(!hwAfter.entries.flatMap(\.unresolvedIndirects).contains(0x30794))
+        #expect(resolvedListing.instructions.count >= listing.instructions.count)
+
         if FileManager.default.isExecutableFile(atPath: RoundTripVerifier.defaultVasmPath) {
-            let result = RoundTripVerifier.verify(image: image, project: project, listing: listing)
-            #expect(result.matched, "pal.bin mismatch: \(result.mismatches.first.map { "\($0)" } ?? result.vasmOutput)")
+            let result = RoundTripVerifier.verify(image: image, project: project, listing: resolvedListing)
+            #expect(result.matched, "pal.bin mismatch after resolving indirects: \(result.mismatches.first.map { "\($0)" } ?? result.vasmOutput)")
         }
     }
 

@@ -5,6 +5,8 @@ import Observation
 enum CanvasTab: String, CaseIterable, Identifiable {
     case disassembly = "Disasm"
     case hex = "Hex"
+    case copper = "Copper"
+    case callGraph = "Call Graph"
     case entropy = "Entropy"
 
     var id: String { rawValue }
@@ -31,6 +33,12 @@ final class WorkbenchStore {
     var project: DisDeluxeProject?
     var projectURL: URL?
     var listing: DisassemblyListing?
+    var anchors: [SemanticAnchor] = []
+    var hwScan: HWScanReport?
+    var copperLists: [CopperListReport] = []
+    var selectedHWTagFilter: HardwareTag? = nil
+    var selectedPureRAMOnly: Bool = false
+    var focusedCallGraphAddress: UInt32? = nil
     var selectedAddress: UInt32?
     var searchText: String = ""
     var activeCanvasTab: CanvasTab = .disassembly
@@ -224,9 +232,68 @@ final class WorkbenchStore {
     func reanalyze() {
         guard let target, let project else {
             listing = nil
+            anchors = []
+            hwScan = nil
+            copperLists = []
             return
         }
-        listing = FlowAnalyzer.analyze(image: target, project: project)
+        let analyzed = FlowAnalyzer.analyze(image: target, project: project)
+        listing = analyzed
+        anchors = SemanticAnchorScanner.scan(image: target, project: project, listing: analyzed)
+        hwScan = HWScanAnalyzer.analyze(listing: analyzed, project: project)
+        copperLists = CopperAnalyzer.analyzeAll(image: target, project: project, listing: analyzed)
+    }
+
+    func resolveIndirect(at callAddress: UInt32, targets: [UInt32]) {
+        guard var proj = project, !targets.isEmpty else { return }
+        proj.addIndirectTargets(targets, at: callAddress)
+        self.project = proj
+        self.roundTripState = .idle
+        reanalyze()
+    }
+
+    func removeIndirectTarget(at callAddress: UInt32, target: UInt32) {
+        guard var proj = project, var list = proj.indirectTargets[callAddress] else { return }
+        list.removeAll { $0 == target }
+        if list.isEmpty {
+            proj.indirectTargets.removeValue(forKey: callAddress)
+        } else {
+            proj.indirectTargets[callAddress] = list
+        }
+        self.project = proj
+        self.roundTripState = .idle
+        reanalyze()
+    }
+
+    func inspectCopper(at address: UInt32, markRegion: Bool = false) {
+        guard let target else { return }
+        guard let report = CopperAnalyzer.analyze(at: address, in: target) else {
+            errorMessage = "Cannot decode Copper list at \(BinaryRead.formatHex(address))."
+            return
+        }
+        if markRegion, var proj = project {
+            proj.reclassify(range: report.startAddress..<report.endAddress, to: .copperList)
+            self.project = proj
+            self.roundTripState = .idle
+            reanalyze()
+        } else if !copperLists.contains(where: { $0.startAddress == report.startAddress }) {
+            copperLists.append(report)
+            copperLists.sort { $0.startAddress < $1.startAddress }
+        }
+        selectedAddress = report.startAddress
+        activeCanvasTab = .copper
+    }
+
+    var filteredSubroutines: [HWScanEntry] {
+        guard let hwScan else { return [] }
+        return hwScan.entries.filter { entry in
+            if selectedPureRAMOnly && !entry.isPureRAM { return false }
+            if let tag = selectedHWTagFilter {
+                if tag == .pureRAM { return entry.isPureRAM }
+                return entry.transitiveTags.contains(tag)
+            }
+            return true
+        }
     }
 
     func navigate(to address: UInt32, pushHistory: Bool = true) {

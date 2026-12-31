@@ -19,6 +19,9 @@ guard let command = args.first, args.count >= 2 else {
       disdeluxe inventory <path> [--base 0x30000]
       disdeluxe disasm <path> [--base 0x30000] [--entry 0x30040] [--start 0x30040] [--end 0x30080] [--project p.disdeluxe] [--cnf p.cnf]
       disdeluxe verify <path> [--base 0x30000] [--entry 0x30040] [--project p.disdeluxe] [--cnf p.cnf] [--vasm /usr/local/bin/vasmm68k_mot]
+      disdeluxe anchors <path> [--base 0x30000] [--entry 0x30040] [--category <name>]
+      disdeluxe hwscan <path> [--base 0x30000] [--entry 0x30040] [--pure-ram]
+      disdeluxe copper <path> [--base 0x30000] [--entry 0x30040] [--addr 0x3013a]
     \n
     """, stderr)
     exit(1)
@@ -104,6 +107,43 @@ do {
                 print("  mismatch @ \(BinaryRead.formatHex(m.address)) (off \(m.offset)): exp \(String(format: "%02x", m.expected)) != act \(act) line \(m.sourceLine ?? 0): \(m.sourceText ?? "")")
             }
             exit(2)
+        }
+
+    case "anchors":
+        let listing = FlowAnalyzer.analyze(image: image, project: resolved)
+        let anchors = SemanticAnchorScanner.scan(image: image, project: resolved, listing: listing)
+        let catFilter = flagValue("--category")?.lowercased()
+        for a in anchors {
+            if let catFilter, !a.category.rawValue.lowercased().contains(catFilter) { continue }
+            print("\(BinaryRead.formatHex(a.address))  [\(a.category.rawValue)]  \(a.registerName)  \(a.instructionText)")
+        }
+
+    case "hwscan":
+        let listing = FlowAnalyzer.analyze(image: image, project: resolved)
+        let report = HWScanAnalyzer.analyze(listing: listing, project: resolved)
+        let pureOnly = args.contains("--pure-ram")
+        print("subroutines=\(report.entries.count) pure_ram=\(report.pureRAMCount) hw=\(report.hardwareTouchingCount) unresolved_indirect=\(report.unresolvedIndirectCount)")
+        for entry in report.entries {
+            if pureOnly && !entry.isPureRAM { continue }
+            let tags = entry.isPureRAM ? "Pure RAM" : entry.transitiveTags.map(\.rawValue).joined(separator: ", ")
+            let ind = entry.unresolvedIndirects.isEmpty ? "" : " [unresolved: \(entry.unresolvedIndirects.count)]"
+            print("  \(BinaryRead.formatHex(entry.address))  \(entry.name)  (\(entry.instructionCount) ins)  [\(tags)]\(ind)")
+        }
+
+    case "copper":
+        let reports: [CopperListReport]
+        if let addr = flagValue("--addr").flatMap(BinaryRead.parseHexOrDecimal) {
+            reports = CopperAnalyzer.analyze(at: addr, in: image).map { [$0] } ?? []
+        } else {
+            let listing = FlowAnalyzer.analyze(image: image, project: resolved)
+            reports = CopperAnalyzer.analyzeAll(image: image, project: resolved, listing: listing)
+        }
+        print("copper_lists=\(reports.count)")
+        for rep in reports {
+            print("== \(rep.sourceLabel) (\(rep.instructions.count) ins, palette=\(rep.palette.count), end=\(rep.terminatedByEnd)) ==")
+            for row in rep.instructions.prefix(64) {
+                print("  \(BinaryRead.formatHex(row.address))  \(row.mnemonic)  \(row.detail)")
+            }
         }
 
     default:

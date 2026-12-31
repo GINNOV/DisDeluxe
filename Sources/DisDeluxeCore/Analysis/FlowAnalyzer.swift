@@ -65,9 +65,22 @@ public struct DisassemblyListing: Sendable {
     public let xrefsFrom: [UInt32: [XRef]]
     public let xrefsTo: [UInt32: [XRef]]
     public let issues: [AnnotationIssue]
+    public let resolvedHardwareAddresses: [UInt32: [UInt32]]
+    public let discoveredCopperAddresses: [UInt32]
 
     public func resolvedLabel(at address: UInt32, project: DisDeluxeProject) -> String? {
         project.labels[address] ?? autoLabels[address]
+    }
+
+    /// Combined direct + base-register-resolved hardware addresses for an instruction.
+    public func allHardwareAddresses(at address: UInt32) -> [UInt32] {
+        var result: [UInt32] = instructions[address]?.hardwareAddresses ?? []
+        if let resolved = resolvedHardwareAddresses[address] {
+            for r in resolved where !result.contains(r) {
+                result.append(r)
+            }
+        }
+        return result
     }
 }
 
@@ -81,6 +94,8 @@ public enum FlowAnalyzer {
         var xrefsFrom: [UInt32: [XRef]] = [:]
         var xrefsTo: [UInt32: [XRef]] = [:]
         var issues: [AnnotationIssue] = []
+        var resolvedHardwareAddresses: [UInt32: [UInt32]] = [:]
+        var discoveredCopperSet = Set<UInt32>()
 
         func isForcedNonCode(_ addr: UInt32) -> Bool {
             if let ov = project.regionOverride(at: addr) {
@@ -128,18 +143,17 @@ public enum FlowAnalyzer {
             }
         }
 
-        // Recursive-descent decode
+        // Recursive-descent decode with per-block constant address-register tracking
         while let startAddr = worklist.popLast() {
             var addr = startAddr
+            var constAddrReg: [UInt8: UInt32] = [:]
+
             while image.containsAddress(addr) && !isForcedNonCode(addr) && instructions[addr] == nil {
-                // Stop if we'd overlap an already-decoded instruction body
                 if coveredBytes.contains(addr) { break }
                 guard let inst = M68kDecoder.decode(from: image, at: addr) else { break }
                 if inst.flow == .invalid {
-                    // Record single invalid word as non-code stop
                     break
                 }
-                // Check instruction doesn't cross into a non-code override or already-covered byte
                 var collides = false
                 for offset in 0..<inst.length {
                     let bAddr = addr &+ UInt32(offset)
@@ -154,6 +168,51 @@ public enum FlowAnalyzer {
                 for offset in 0..<inst.length {
                     coveredBytes.insert(addr &+ UInt32(offset))
                 }
+
+                // Resolve displacement-based hardware accesses via tracked constant address registers
+                var resolvedForInst: [UInt32] = []
+                var writesCopperPtr = false
+                for op in inst.operands {
+                    if case .ea(.addrDisp(let reg, let disp)) = op, let base = constAddrReg[reg] {
+                        let eff = UInt32(bitPattern: Int32(bitPattern: base) &+ Int32(disp)) & 0x00FF_FFFF
+                        if HardwareSymbols.isHardwareAddress(eff) {
+                            if !inst.hardwareAddresses.contains(eff) && !resolvedForInst.contains(eff) {
+                                resolvedForInst.append(eff)
+                            }
+                            if eff == 0x00DF_F080 || eff == 0x00DF_F084 {
+                                writesCopperPtr = true
+                            }
+                        }
+                    } else if case .ea(let ea) = op, let abs = ea.absoluteAddress {
+                        let masked = abs & 0x00FF_FFFF
+                        if masked == 0x00DF_F080 || masked == 0x00DF_F084 {
+                            writesCopperPtr = true
+                        }
+                    }
+                }
+                if !resolvedForInst.isEmpty {
+                    resolvedHardwareAddresses[addr] = resolvedForInst
+                }
+
+                // Detect Copper list pointer writes (COP1LCH / COP2LCH) with known in-image source
+                if writesCopperPtr, inst.mnemonic == "move", inst.size == .long, inst.operands.count == 2 {
+                    let src = inst.operands[0]
+                    var candidate: UInt32?
+                    switch src {
+                    case .ea(.immediate(let val, .long)):
+                        candidate = val & 0x00FF_FFFF
+                    case .ea(.addrReg(let srcReg)):
+                        candidate = constAddrReg[srcReg]
+                    default:
+                        break
+                    }
+                    if let c = candidate, (c & 1) == 0, image.containsAddress(c) {
+                        discoveredCopperSet.insert(c)
+                    }
+                }
+
+                // Update tracked constant address registers conservatively
+                updateConstAddressRegs(for: inst, regs: &constAddrReg)
 
                 if !inst.isCanonical {
                     issues.append(AnnotationIssue(
@@ -184,6 +243,9 @@ public enum FlowAnalyzer {
                         callTargets.insert(target)
                         enqueue(target, isCall: true)
                     }
+                    // Scratch address registers are clobbered across calls
+                    constAddrReg.removeValue(forKey: 0)
+                    constAddrReg.removeValue(forKey: 1)
                     addr = inst.nextAddress
                 case .conditionalBranch(let target):
                     let xr = XRef(from: addr, to: target, kind: .branch)
@@ -211,6 +273,8 @@ public enum FlowAnalyzer {
                             message: "Indirect call \(M68kFormatter.formatLine(inst)) has no resolved targets"
                         ))
                     }
+                    constAddrReg.removeValue(forKey: 0)
+                    constAddrReg.removeValue(forKey: 1)
                     addr = inst.nextAddress
                 case .indirectBranch:
                     if project.indirectTargets[addr]?.isEmpty ?? true {
@@ -262,7 +326,7 @@ public enum FlowAnalyzer {
             }
         }
 
-        // Build subroutine summaries + hardware boundary tags
+        // Build subroutine summaries + hardware boundary tags (using direct + resolved hardware addresses)
         let sortedSubStarts = callTargets.filter { instructions[$0] != nil }.sorted()
         var subroutines: [SubroutineSummary] = []
         subroutines.reserveCapacity(sortedSubStarts.count)
@@ -280,7 +344,11 @@ public enum FlowAnalyzer {
                 guard let inst = instructions[walk] else { break }
                 count += 1
                 endAddr = inst.nextAddress
-                for hw in inst.hardwareAddresses {
+                var combinedHW = inst.hardwareAddresses
+                if let resolved = resolvedHardwareAddresses[walk] {
+                    combinedHW.append(contentsOf: resolved)
+                }
+                for hw in combinedHW {
                     if let t = HardwareSymbols.tag(forAddress: hw) { directTags.insert(t) }
                 }
                 if inst.lvoOffset != nil {
@@ -350,7 +418,7 @@ public enum FlowAnalyzer {
                         hasUnresolvedIndirect: false
                     ))
                 }
-                if let label = project.labels[addr] ?? autoLabels[addr] {
+                if let label = project.labels[addr] ?? frozenAutoLabels[addr] {
                     rows.append(ListingRow(
                         id: "lbl-\(addr)",
                         address: addr,
@@ -367,7 +435,13 @@ public enum FlowAnalyzer {
                     let formatted = M68kFormatter.format(inst, options: formatOptions)
                     var hwTags = Set<HardwareTag>()
                     var notes: [String] = []
-                    for hw in inst.hardwareAddresses {
+                    var combinedHW = inst.hardwareAddresses
+                    if let resolved = resolvedHardwareAddresses[addr] {
+                        for r in resolved where !combinedHW.contains(r) {
+                            combinedHW.append(r)
+                        }
+                    }
+                    for hw in combinedHW {
                         if let name = HardwareSymbols.name(forAddress: hw) {
                             notes.append(name)
                         }
@@ -407,7 +481,6 @@ public enum FlowAnalyzer {
                     continue
                 }
 
-                // Non-code region: respect explicit overrides and split at labels/instructions/comments
                 let override = project.regionOverride(at: addr)
                 let kind = override?.kind ?? .dataByte
                 let maxEnd = min(segEnd, override?.end ?? segEnd)
@@ -431,7 +504,6 @@ public enum FlowAnalyzer {
                     continue
                 }
 
-                // Determine contiguous chunk end without crossing labels, comments, banners, or code
                 let unitSize = (kind == .dataLong) ? 4 : ((kind == .dataWord || kind == .jumpTable) ? 2 : 1)
                 let chunkLimit = (kind == .text) ? 32 : (unitSize == 4 ? 16 : (unitSize == 2 ? 16 : 8))
                 var chunkEnd = addr
@@ -507,8 +579,73 @@ public enum FlowAnalyzer {
             subroutines: subroutines,
             xrefsFrom: xrefsFrom,
             xrefsTo: xrefsTo,
-            issues: issues
+            issues: issues,
+            resolvedHardwareAddresses: resolvedHardwareAddresses,
+            discoveredCopperAddresses: discoveredCopperSet.sorted()
         )
+    }
+
+    private static func updateConstAddressRegs(for inst: M68kInstruction, regs: inout [UInt8: UInt32]) {
+        switch inst.mnemonic {
+        case "lea":
+            guard inst.operands.count == 2, case .ea(.addrReg(let dst)) = inst.operands[1] else { return }
+            switch inst.operands[0] {
+            case .ea(.absLong(let addr)):
+                regs[dst] = addr & 0x00FF_FFFF
+            case .ea(.absShort(let w)):
+                regs[dst] = UInt32(bitPattern: Int32(w)) & 0x00FF_FFFF
+            case .ea(.pcDisp(_, _, let target)):
+                regs[dst] = target & 0x00FF_FFFF
+            default:
+                regs.removeValue(forKey: dst)
+            }
+        case "movea":
+            guard inst.operands.count == 2, case .ea(.addrReg(let dst)) = inst.operands[1] else { return }
+            if inst.size == .long, case .ea(.immediate(let val, .long)) = inst.operands[0] {
+                regs[dst] = val & 0x00FF_FFFF
+            } else if case .ea(.addrReg(let src)) = inst.operands[0], let base = regs[src], inst.size == .long {
+                regs[dst] = base
+            } else {
+                regs.removeValue(forKey: dst)
+            }
+        case "adda", "suba", "addq", "subq":
+            if inst.operands.count == 2, case .ea(.addrReg(let dst)) = inst.operands[1] {
+                regs.removeValue(forKey: dst)
+            }
+        case "link", "unlk":
+            if case .ea(.addrReg(let dst)) = inst.operands.first {
+                regs.removeValue(forKey: dst)
+            }
+        case "exg":
+            for op in inst.operands {
+                if case .ea(.addrReg(let dst)) = op {
+                    regs.removeValue(forKey: dst)
+                }
+            }
+        case "movem":
+            if inst.operands.count == 2, case .ea(.registerList(let mask, let reversed)) = inst.operands[1] {
+                for a in 0..<8 {
+                    let bitIndex = reversed ? (15 - (8 + a)) : (8 + a)
+                    if ((mask >> bitIndex) & 1) != 0 {
+                        regs.removeValue(forKey: UInt8(a))
+                    }
+                }
+            }
+        case "move":
+            if inst.operands.count == 2, case .ea(.usp) = inst.operands[0], case .ea(.addrReg(let dst)) = inst.operands[1] {
+                regs.removeValue(forKey: dst)
+            }
+        default:
+            // Any post-inc / pre-dec modifies An
+            for op in inst.operands {
+                switch op {
+                case .ea(.addrPostInc(let r)), .ea(.addrPreDec(let r)):
+                    regs.removeValue(forKey: r)
+                default:
+                    break
+                }
+            }
+        }
     }
 
     public static func resolveJumpTableTargets(_ jt: JumpTableDef, in image: TargetImage) -> [UInt32] {
