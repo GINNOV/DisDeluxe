@@ -3,6 +3,7 @@ import SwiftUI
 
 struct BottomDrawerView: View {
     @Environment(WorkbenchStore.self) private var store
+    @State private var vAmigaCommandText: String = ""
 
     var body: some View {
         @Bindable var store = store
@@ -15,7 +16,7 @@ struct BottomDrawerView: View {
                     }
                 }
                 .pickerStyle(.segmented)
-                .frame(maxWidth: 260)
+                .frame(maxWidth: 340)
 
                 Spacer()
 
@@ -37,6 +38,8 @@ struct BottomDrawerView: View {
                 roundTripPane
             case .issues:
                 issuesPane
+            case .vamiga:
+                vAmigaPane
             }
         }
         .background(DisDeluxeTheme.wellBackground)
@@ -140,5 +143,101 @@ struct BottomDrawerView: View {
                 .padding(10)
             }
         )
+    }
+
+    private var vAmigaPane: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(store.vAmigaBusy ? DisDeluxeTheme.accentOrange : (store.vAmigaConnected ? DisDeluxeTheme.accentCyan : .secondary))
+                        .frame(width: 8, height: 8)
+                    Text(store.vAmigaBusy ? "Executing" : (store.vAmigaConnected ? "Connected" : "Disconnected"))
+                        .font(.caption.weight(.semibold))
+                }
+                .frame(width: 100, alignment: .leading)
+
+                Button("Connect") { store.connectVAmiga() }
+                    .disabled(store.vAmigaBusy)
+                Button("Pause") { store.sendVAmigaCommand("amiga pause") }
+                    .disabled(store.vAmigaBusy || !store.vAmigaConnected)
+                Button("Run") { store.sendVAmigaCommand("amiga run") }
+                    .disabled(store.vAmigaBusy || !store.vAmigaConnected)
+                Button("CPU") { store.sendVAmigaCommand("r cpu") }
+                    .disabled(store.vAmigaBusy || !store.vAmigaConnected)
+                Button("Step") { store.sendVAmigaCommand("s") }
+                    .disabled(store.vAmigaBusy || !store.vAmigaConnected)
+                Button("Disconnect") { store.disconnectVAmiga() }
+                    .disabled(!store.vAmigaConnected)
+
+                Spacer()
+
+                TextField("r cpu", text: $vAmigaCommandText)
+                    .font(.system(.caption, design: .monospaced))
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 180)
+                    .onSubmit {
+                        let cmd = vAmigaCommandText
+                        vAmigaCommandText = ""
+                        store.sendVAmigaCommand(cmd)
+                    }
+                    .disabled(store.vAmigaBusy)
+            }
+            .controlSize(.small)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+
+            if let cpu = store.vAmigaCPU {
+                HStack(spacing: 12) {
+                    Button(String(format: "PC $%06X", cpu.pc)) {
+                        store.navigate(to: cpu.pc)
+                        store.activeCanvasTab = .disassembly
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(DisDeluxeTheme.accentCyan)
+                    Text(String(format: "SR $%04X", cpu.sr))
+                    Text("D0–D3: " + cpu.dataRegisters.prefix(4).map { String(format: "%08X", $0) }.joined(separator: " "))
+                        .foregroundStyle(.secondary)
+                    Text("A7: " + String(format: "%08X", cpu.addressRegisters.last ?? 0))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+                .font(.system(.caption2, design: .monospaced))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 3)
+                .background(DisDeluxeTheme.cardFill)
+            }
+
+            Divider()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(store.vAmigaRecords.reversed()) { rec in
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack {
+                                Text("> \(rec.command)")
+                                    .foregroundStyle(DisDeluxeTheme.accentCyan)
+                                Spacer()
+                                Text("\(rec.durationMs) ms")
+                                    .foregroundStyle(.secondary)
+                            }
+                            if let err = rec.error {
+                                Text(err)
+                                    .foregroundStyle(DisDeluxeTheme.statusRed)
+                            } else if !rec.response.isEmpty {
+                                Text(rec.response)
+                                    .foregroundStyle(.primary.opacity(0.9))
+                                    .textSelection(.enabled)
+                            }
+                        }
+                        .font(.system(.caption2, design: .monospaced))
+                        .padding(6)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(DisDeluxeTheme.cardFill, in: RoundedRectangle(cornerRadius: 6))
+                    }
+                }
+                .padding(8)
+            }
+        }
     }
 }

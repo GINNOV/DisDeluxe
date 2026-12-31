@@ -321,6 +321,9 @@ public enum TargetLoader {
 
         let ext = url.pathExtension.lowercased()
         let data = try Data(contentsOf: url)
+        if ext == "uss" || UAESnapshotLoader.isUAESnapshot(data) {
+            return try UAESnapshotLoader.load(data: data, fileName: url.lastPathComponent, sourceURL: url)
+        }
         if ext == "adf" || data.count == ADFLoader.ddSize || data.count == ADFLoader.hdSize {
             return try ADFLoader.load(data: data, fileName: url.lastPathComponent, sourceURL: url)
         }
